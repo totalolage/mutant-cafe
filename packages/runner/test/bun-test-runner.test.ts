@@ -147,6 +147,13 @@ it.live("rejects absolute Windows paths and traversal in script arguments", () =
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* fs.makeTempDirectoryScoped();
+    for (const command of [
+      "bun -- test -t ../outside.test.ts", "bun -- test --test-name-pattern C:/outside.test.ts",
+      "bun -t test ../outside.test.ts", "bun --test-name-pattern test C:/outside.test.ts",
+      "bun -t test -- -t ../outside.test.ts", "bun test -t", "bun test --test-name-pattern"]) {
+      yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: command } }));
+      expect((yield* readBunScript(root).pipe(Effect.flip))._tag).toBe("TestSpawnError");
+    }
     const prefixes = ["-- -t", "-- --test-name-pattern", "--conditions -t", "--conditions --test-name-pattern", "--preload -t"];
     const positional = prefixes.flatMap(prefix => ["../outside.test.ts", "C:/outside.test.ts", "D:\\outside.test.ts"].map(file => `${prefix} ${file}`));
     for (const arg of ["C:/tests", "D:\\tests", "--preload=C:/setup.ts", "..\\tests", ...positional]) {
@@ -160,10 +167,13 @@ it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* TestRunner;
-    for (const filter of [String.raw`-t '\d+'`, String.raw`--concurrent -t '\d+'`, '--test-name-pattern="A: works"', String.raw`--test-name-pattern="\d+"`]) {
+    for (const filter of [
+      String.raw`--smol -t '\d+'`, String.raw`--no-env-file -t '\d+'`,
+      String.raw`-t '\d+'`, String.raw`--concurrent -t '\d+'`, '--test-name-pattern="A: works"', String.raw`--test-name-pattern="\d+"`,
+    ]) {
       const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
       yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${filter}` } }));
-      yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("A: works 123", () => {});');
+      yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("A: works 123", () => {}); test("unwanted", () => { throw Error("wrong test"); });');
       const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
       yield* runner.open!(dir, false, false, 1, "bun");
       yield* runner.baseline(dir, undefined, 15_000);

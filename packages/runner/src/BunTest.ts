@@ -112,7 +112,9 @@ function parseJsonSafe(raw: string): Record<string, unknown> | undefined {
 const BOOLEAN_FLAGS = new Set([
   "--no-orphans", "-u", "--update-snapshots", "--todo", "--only", "--concurrent",
   "--randomize", "--coverage", "--dots", "--only-failures", "--isolate", "--no-isolate",
-  "--update-timings", "--check",
+  "--update-timings", "--check", "--smol", "--no-env-file", "--no-install", "--no-warnings",
+  "--no-macros", "--no-addons", "--preserve-symlinks", "--preserve-symlinks-main",
+  "--prefer-offline", "--prefer-latest", "--expose-gc", "--no-deprecation", "--silent",
 ]);
 
 export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: string) {
@@ -124,19 +126,28 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
   const scripts = pkg?.scripts !== null && typeof pkg?.scripts === "object" ? (pkg.scripts as Record<string, unknown>) : undefined;
   const script = typeof scripts?.test === "string" ? scripts.test : undefined;
   const parsed = parseBunTestScript(script);
-  const args = [...parsed.preArgs, ...parsed.args];
-  let positional = false;
-  let mayBeValue = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--") positional = true;
-    if (!positional && !mayBeValue) {
-      if (arg === "-t" || arg === "--test-name-pattern") { i++; continue; }
-      if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
-    }
-    mayBeValue = arg.startsWith("-") && !arg.includes("=") && !BOOLEAN_FLAGS.has(arg);
-    if (/^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/"))) {
-      return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
+  // Controlled runner flags separate these groups at launch. A value must
+  // never come from the other group or consume a runner flag.
+  if (parsed.preArgs.includes("--")) {
+    return yield* new TestSpawnError({ command: ["bun", "test"], message: "Bun option terminator must follow the test command" });
+  }
+  for (const args of [parsed.preArgs, parsed.args]) {
+    let positional = false;
+    let mayBeValue = false;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--") positional = true;
+      if (!positional && !mayBeValue) {
+        if (arg === "-t" || arg === "--test-name-pattern") {
+          if (++i === args.length) return yield* new TestSpawnError({ command: ["bun", "test"], message: "Missing Bun test name pattern" });
+          continue;
+        }
+        if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
+      }
+      mayBeValue = arg.startsWith("-") && !arg.includes("=") && !BOOLEAN_FLAGS.has(arg);
+      if (/^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/"))) {
+        return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
+      }
     }
   }
   // Normalize preloads for the child runtime, even when Node launched the CLI.
