@@ -80,8 +80,15 @@ export function parseBunTestScript(script?: string): ParsedBunTestScript {
   if (tokens[i++] !== "test") return empty;
   let baselineTimeout: string | undefined;
   const args: string[] = [];
+  let mayBeValue = false;
   while (i < tokens.length) {
     const token = tokens[i++]!;
+    // A pattern can itself be "--" or a runner-controlled flag.
+    if (!mayBeValue && isTestNameFlag(token) && i < tokens.length) {
+      args.push(token, tokens[i++]!);
+      continue;
+    }
+    mayBeValue = false;
     if (token === "--") {
       args.push(token, ...tokens.slice(i));
       break;
@@ -94,6 +101,7 @@ export function parseBunTestScript(script?: string): ParsedBunTestScript {
       continue;
     }
     args.push(token);
+    mayBeValue = mayConsumeValue(token);
   }
   return { env, preArgs, args, ...(baselineTimeout === undefined ? {} : { baselineTimeout }) };
 }
@@ -129,6 +137,14 @@ const BOOLEAN_FLAGS = new Set([
   "--ignore-dce-annotations", "--no-env-file", "--no-color", "--color", "-h", "--help",
 ]);
 
+function isTestNameFlag(arg: string): boolean {
+  return arg === "-t" || arg === "--test-name-pattern";
+}
+
+function mayConsumeValue(arg: string): boolean {
+  return arg.startsWith("-") && !arg.includes("=") && !BOOLEAN_FLAGS.has(arg);
+}
+
 export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -150,13 +166,13 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
       const arg = args[i]!;
       if (arg === "--") positional = true;
       if (!positional && !mayBeValue) {
-        if (arg === "-t" || arg === "--test-name-pattern") {
+        if (isTestNameFlag(arg)) {
           if (++i === args.length) return yield* new TestSpawnError({ command: ["bun", "test"], message: "Missing Bun test name pattern" });
           continue;
         }
         if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
       }
-      mayBeValue = arg.startsWith("-") && !arg.includes("=") && !BOOLEAN_FLAGS.has(arg);
+      mayBeValue = mayConsumeValue(arg);
       if (/^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/"))) {
         return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
       }

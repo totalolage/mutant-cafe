@@ -40,6 +40,19 @@ it("only reads direct Bun commands and preserves filters after bare --bail", () 
   expect(parseBunTestScript("bun test --bail test/unit").args).toEqual(["test/unit"]);
 });
 
+it("consumes test-name patterns before interpreting controlled flags or the terminator", () => {
+  for (const flag of ["-t", "--test-name-pattern"]) {
+    for (const pattern of ["--", "--timeout=100", "--bail", "--reporter", "--reporter-outfile=out.xml"]) {
+      const parsed = parseBunTestScript(`bun test ${flag} '${pattern}' --timeout=1000 --bail -- ./test`);
+      expect(parsed.args).toEqual([flag, pattern, "--", "./test"]);
+      expect(parsed.baselineTimeout).toBe("1000");
+    }
+    const value = parseBunTestScript(`bun test --conditions ${flag} --timeout=1000`);
+    expect(value.args).toEqual(["--conditions", flag]);
+    expect(value.baselineTimeout).toBe("1000");
+  }
+});
+
 it("parses bun test script flags while stripping runner-controlled flags", () => {
   expect(parseBunTestScript("bun test --pass-with-no-tests")).toEqual({
     env: {},
@@ -163,11 +176,12 @@ it.live("rejects absolute Windows paths and traversal in script arguments", () =
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths", () =>
+it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths or Bun options", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* TestRunner;
     for (const filter of [
+      "-t '--'", "--test-name-pattern '--timeout=100'",
       String.raw`-i -t '\d+'`, String.raw`-i --test-name-pattern '\d+'`,
       String.raw`--trace-warnings -t '\d+'`, String.raw`--use-system-ca -t '\d+'`,
       String.raw`--trace-deprecation --test-name-pattern '\d+'`, String.raw`--tls-min-v1.2 -t '\d+'`,
@@ -175,11 +189,15 @@ it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths
       String.raw`-t '\d+'`, String.raw`--concurrent -t '\d+'`, '--test-name-pattern="A: works"', String.raw`--test-name-pattern="\d+"`,
     ]) {
       const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
-      yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${filter}` } }));
-      yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("A: works 123", () => {}); test("unwanted", () => { throw Error("wrong test"); });');
+      yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${filter} --timeout=10000` } }));
+      yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("A: works 123 --timeout=100", () => {}); test("unwanted", () => { throw Error("wrong test"); });');
       const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
       yield* runner.open!(dir, false, false, 1, "bun");
       yield* runner.baseline(dir, undefined, 15_000);
+      if (filter === "-t '--'") {
+        const run = yield* runner.runRelated(dir, "a.ts", 15_000, 500);
+        expect(run.command.filter(arg => arg.startsWith("--timeout="))).toEqual(["--timeout=500"]);
+      }
     }
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
   30_000,
