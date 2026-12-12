@@ -168,6 +168,7 @@ it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* TestRunner;
     for (const filter of [
+      String.raw`-i -t '\d+'`, String.raw`-i --test-name-pattern '\d+'`,
       String.raw`--trace-warnings -t '\d+'`, String.raw`--use-system-ca -t '\d+'`,
       String.raw`--trace-deprecation --test-name-pattern '\d+'`, String.raw`--tls-min-v1.2 -t '\d+'`,
       String.raw`--smol -t '\d+'`, String.raw`--no-env-file -t '\d+'`,

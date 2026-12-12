@@ -118,7 +118,7 @@ const BOOLEAN_FLAGS = new Set([
   "--silent", "-v", "--version", "--revision", "-b", "--bun", "--workspaces",
   "--sequential", "--no-exit-on-error", "--watch", "--hot", "--no-clear-screen",
   "--check", "--smol", "--interactive", "--cpu-prof", "--cpu-prof-md", "--heap-prof",
-  "--heap-prof-md", "--if-present", "--no-install", "--prefer-offline", "--prefer-latest",
+  "--heap-prof-md", "--if-present", "-i", "--no-install", "--prefer-offline", "--prefer-latest",
   "--experimental-http2-fetch", "--experimental-http3-fetch", "--insecure-http-parser",
   "--experimental-stream-iter", "--expose-gc", "--no-deprecation", "--throw-deprecation",
   "--no-warnings", "--trace-warnings", "--trace-deprecation", "--pending-deprecation",
