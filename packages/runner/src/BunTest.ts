@@ -27,7 +27,7 @@ const CONTROLLED_FLAGS_WITH_VALUE = new Set([
 
 function tokenize(input: string): Array<string> {
   const tokens: Array<string> = [];
-  let current = "";
+  let current: string | undefined;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < input.length; i++) {
     const ch = input[i]!;
@@ -36,17 +36,18 @@ function tokenize(input: string): Array<string> {
       else if (ch === "\\" && quote === '"' && /["\\$]/.test(input[i + 1] ?? "")) current += input[++i]!;
       else current += ch;
     } else if (ch === "'" || ch === '"') {
+      current ??= "";
       quote = ch;
     } else if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (current !== undefined) {
         tokens.push(current);
-        current = "";
+        current = undefined;
       }
     } else {
-      current += ch;
+      current = (current ?? "") + ch;
     }
   }
-  if (current.length > 0) tokens.push(current);
+  if (current !== undefined) tokens.push(current);
   return tokens;
 }
 
@@ -84,7 +85,7 @@ export function parseBunTestScript(script?: string): ParsedBunTestScript {
   while (i < tokens.length) {
     const token = tokens[i++]!;
     // A pattern can itself be "--" or a runner-controlled flag.
-    if (!mayBeValue && isTestNameFlag(token) && i < tokens.length) {
+    if (!mayBeValue && takesSeparateValue(token) && i < tokens.length) {
       args.push(token, tokens[i++]!);
       continue;
     }
@@ -141,6 +142,25 @@ function isTestNameFlag(arg: string): boolean {
   return arg === "-t" || arg === "--test-name-pattern";
 }
 
+// These options consume the following token even when it looks like another
+// option. Keep optional-value flags (e.g. --parallel) out of this group.
+const VALUE_FLAGS = new Set([
+  "--conditions", "--preload", "-r", "--require", "--import", "--env-file", "--config", "-c",
+  "--rerun-each", "--retry", "--seed", "--coverage-reporter", "--coverage-dir", "--max-concurrency",
+  "--path-ignore-patterns", "--parallel-delay", "--shard", "--timings", "--elide-lines", "-F", "--filter",
+  "--shell", "--watch-kill-signal", "--cpu-prof-name", "--cpu-prof-dir", "--cpu-prof-interval",
+  "--heap-prof-name", "--heap-prof-dir", "--heap-prof-interval", "-e", "--eval", "-p", "--print",
+  "--port", "--fetch-preconnect", "--max-http-header-size", "--dns-result-order", "--redirect-warnings",
+  "--disable-warning", "--title", "--unhandled-rejections", "--console-depth", "--user-agent",
+  "--cron-title", "--cron-period", "--main-fields", "--extension-order", "--tsconfig-override",
+  "-d", "--define", "--drop", "--feature", "-l", "--loader", "--jsx-factory", "--jsx-fragment",
+  "--jsx-import-source", "--jsx-runtime",
+]);
+
+function takesSeparateValue(arg: string): boolean {
+  return isTestNameFlag(arg) || VALUE_FLAGS.has(arg);
+}
+
 function mayConsumeValue(arg: string): boolean {
   return arg.startsWith("-") && !arg.includes("=") && !BOOLEAN_FLAGS.has(arg);
 }
@@ -163,16 +183,20 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
     let positional = false;
     let mayBeValue = false;
     for (let i = 0; i < args.length; i++) {
-      const arg = args[i]!;
+      let arg = args[i]!;
       if (arg === "--") positional = true;
-      if (!positional && !mayBeValue) {
+      const isOption = !positional && !mayBeValue;
+      mayBeValue = mayConsumeValue(arg);
+      if (isOption && /^(?:-t|--test-name-pattern)=/.test(arg)) continue;
+      if (isOption && takesSeparateValue(arg)) {
+        mayBeValue = false;
         if (isTestNameFlag(arg)) {
           if (++i === args.length) return yield* new TestSpawnError({ command: ["bun", "test"], message: "Missing Bun test name pattern" });
           continue;
         }
-        if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
+        // Validate the value as data without interpreting it as another flag.
+        if (i + 1 < args.length) arg = args[++i]!;
       }
-      mayBeValue = mayConsumeValue(arg);
       if (/^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/"))) {
         return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
       }

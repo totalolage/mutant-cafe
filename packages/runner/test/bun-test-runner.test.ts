@@ -47,6 +47,14 @@ it("consumes test-name patterns before interpreting controlled flags or the term
       expect(parsed.args).toEqual([flag, pattern, "--", "./test"]);
       expect(parsed.baselineTimeout).toBe("1000");
     }
+    for (const quote of ["''", '""']) {
+      const empty = parseBunTestScript(`bun test ${flag} ${quote} --timeout=1000`);
+      expect(empty.args).toEqual([flag, ""]);
+      expect(empty.baselineTimeout).toBe("1000");
+    }
+    const chained = parseBunTestScript(`bun test --conditions -t ${flag} '--' --timeout=1000`);
+    expect(chained.args).toEqual(["--conditions", "-t", flag, "--"]);
+    expect(chained.baselineTimeout).toBe("1000");
     const value = parseBunTestScript(`bun test --conditions ${flag} --timeout=1000`);
     expect(value.args).toEqual(["--conditions", flag]);
     expect(value.baselineTimeout).toBe("1000");
@@ -197,6 +205,39 @@ it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths
       if (filter === "-t '--'") {
         const run = yield* runner.runRelated(dir, "a.ts", 15_000, 500);
         expect(run.command.filter(arg => arg.startsWith("--timeout="))).toEqual(["--timeout=500"]);
+      }
+    }
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live.skipIf(!hasBun)("keeps empty patterns and consumes option values exactly once", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const runner = yield* TestRunner;
+    for (const flag of ["-t", "--test-name-pattern"]) {
+      for (const filter of [`${flag} ''`, `--conditions -t ${flag} '--'`, `--conditions -t ${flag} '--timeout=100'`]) {
+        const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+        const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+        yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${filter} --timeout=1000` } }));
+        yield* fs.writeFileString(`${root}/a.test.ts`, [
+          'import {test} from "bun:test";',
+          'test("--timeout=1000", () => {});',
+          'test("unwanted", () => { throw Error("unfiltered test ran"); });',
+        ].join("\n"));
+        yield* runner.open!(dir, false, false, 1, "bun");
+        if (filter.endsWith("''")) {
+          const failure = yield* runner.baseline(dir, undefined, 15_000).pipe(Effect.flip);
+          expect(failure._tag).toBe("BaselineFailed");
+          if (failure._tag === "BaselineFailed") expect(failure.output).toContain("unfiltered test ran");
+        } else {
+          const baseline = yield* runner.baseline(dir, undefined, 15_000);
+          expect(baseline.testCommand).toContain("--timeout=1000");
+        }
+        const run = yield* runner.runRelated(dir, "a.ts", 15_000, 50);
+        expect(run.command).toContain("--timeout=50");
+        expect(run.command).not.toContain("--timeout=1000");
+        expect(run.status).toBe(filter.endsWith("''") ? "failed" : "untested");
       }
     }
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
