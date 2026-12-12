@@ -153,6 +153,22 @@ it.live("rejects absolute Windows paths and traversal in script arguments", () =
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const runner = yield* TestRunner;
+    for (const filter of [String.raw`-t '\d+'`, '--test-name-pattern="A: works"', String.raw`--test-name-pattern="\d+"`]) {
+      const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+      yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${filter}` } }));
+      yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("A: works 123", () => {});');
+      const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+      yield* runner.open!(dir, false, false, 1, "bun");
+      yield* runner.baseline(dir, undefined, 15_000);
+    }
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
 it.live.skipIf(!hasBun)("scores passing Bun fallback as untested and selected survivors as missed in runMutants", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -167,17 +183,35 @@ it.live.skipIf(!hasBun)("scores passing Bun fallback as untested and selected su
       span: { start: { line: 1, column: offset + 1 }, end: { line: 1, column: offset + 2 } },
       replacement: { startOffset: offset, endOffset: offset + 1, text: "2" },
     });
-    const report = yield* runMutants({
+    const run = (items: Stream.Stream<Mutant>) => runMutants({
       runner: "bun", root, tsconfig: "tsconfig.json", include: ["*.ts"], exclude: [], functionFilter: [],
       jobs: 1, timeoutMultiplier: 5, minimumTimeoutMs: 15_000, neverTimeoutMs: 1_000, outDir: "mutants.out",
-    }, Stream.make(mutation("unused.ts"), mutation("used.ts"))).pipe(
+    }, items).pipe(
       Effect.provideService(MutantSource, { notMutated: () => Effect.succeed([]), generate: () => Stream.empty,
         checkViable: () => Effect.succeed({ viable: true, diagnostics: [] }) }),
       Effect.provideService(Reporter, { progress: () => Effect.void, write: () => Effect.void }),
     );
+    const report = yield* run(Stream.make(mutation("unused.ts"), mutation("used.ts")));
     expect(report.results.map(result => result.outcome)).toEqual(["untested", "missed"]);
     expect(report.results[0]?.testCommand).not.toContain("./value.test.ts");
     expect(report.results[1]?.testCommand).toContain("./value.test.ts");
+
+    // A passing marker before the noisy hanging test must survive diagnostic truncation.
+    const clean = "export const work = () => Promise.resolve(1);";
+    const startOffset = clean.indexOf("Promise.resolve");
+    yield* fs.writeFileString(`${root}/used.ts`, clean);
+    yield* fs.writeFileString(`${root}/value.test.ts`, [
+      'import { test } from "bun:test"; import { work } from "./used";',
+      'test("first", () => {});',
+      'test("noisy", async () => { console.error("x".repeat(150000)); await work(); }, 12000);',
+    ].join("\n"));
+    const hang = yield* run(Stream.make({
+      ...mutation("used.ts"), genre: "EffectNever" as const, functionName: "work",
+      replacement: { startOffset, endOffset: clean.indexOf(";"), text: "new Promise(() => {})" },
+    }));
+    expect(hang.results[0]?.output).toContain("truncated");
+    expect(hang.results[0]?.output).toContain("Bun test timed out");
+    expect(hang.results[0]?.outcome).toBe("caught");
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
   30_000,
 );

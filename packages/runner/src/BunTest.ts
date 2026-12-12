@@ -33,7 +33,7 @@ function tokenize(input: string): Array<string> {
     const ch = input[i]!;
     if (quote !== null) {
       if (ch === quote) quote = null;
-      else if (ch === "\\" && quote === '"' && i + 1 < input.length) current += input[++i]!;
+      else if (ch === "\\" && quote === '"' && /["\\$]/.test(input[i + 1] ?? "")) current += input[++i]!;
       else current += ch;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
@@ -112,8 +112,14 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
   const scripts = pkg?.scripts !== null && typeof pkg?.scripts === "object" ? (pkg.scripts as Record<string, unknown>) : undefined;
   const script = typeof scripts?.test === "string" ? scripts.test : undefined;
   const parsed = parseBunTestScript(script);
-  if ([...parsed.preArgs, ...parsed.args].some(arg => /^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/")))) {
-    return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
+  const args = [...parsed.preArgs, ...parsed.args];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "-t" || arg === "--test-name-pattern") { i++; continue; }
+    if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
+    if (/^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/"))) {
+      return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
+    }
   }
   // Normalize preloads for the child runtime, even when Node launched the CLI.
   const inherited = runtimeArgs(process.execArgv, process.cwd(), true);
@@ -352,6 +358,11 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   const command = [bunBin, "test", "--preload", owned.preloadPath, ...bunArgs];
   // Drain both streams to EOF, retaining only the most recent 64 KiB for diagnostics.
   const tail = new Uint8Array(64 * 1024);
+  // A killed process may never write JUnit. Preserve collection evidence even
+  // when later output evicts the marker, including markers split across reads.
+  const evidenceDecoder = new TextDecoder();
+  let pending = "";
+  let sawTests = false;
   let written = 0;
   let timeoutMessage = "";
   let exitCode = 1;
@@ -374,6 +385,12 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
     yield* owned.trace("cold-spawn", { childPid: handle.pid });
     const collect = handle.all.pipe(
       Stream.runForEach((chunk) => Effect.sync(() => {
+        if (!sawTests) {
+          const text = pending + evidenceDecoder.decode(chunk, { stream: true });
+          sawTests = outputShowsCollectedTests(text);
+          const line = text.lastIndexOf("\n") + 1;
+          pending = text.length - line <= 64 ? text.slice(line) : "_";
+        }
         written += chunk.length;
         const bytes = chunk.subarray(-tail.length);
         const start = (written - bytes.length) % tail.length;
@@ -416,7 +433,7 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
 
   const testsCollected = parsed !== undefined
     ? parsed.tests > parsed.skipped
-    : outputShowsCollectedTests(output);
+    : sawTests;
 
   const status = rawStatus === "timedOut"
     ? ("timedOut" as const)
