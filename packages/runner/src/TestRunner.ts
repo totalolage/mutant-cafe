@@ -52,7 +52,10 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
         isBaseline: file === undefined, testTimeoutMs, processesSince: openedAt.get(dir.path),
         onBackstop: onBackstop(dir.path), onCommand: command => { lastCommands.set(dir.path, command); },
       });
-      return { ...run, durationMs: elapsed + run.durationMs };
+      // Bun has no reachability probe. A full-suite pass cannot prove the file was loaded.
+      const fallback = file !== undefined && targets.length === 0;
+      return { ...run, durationMs: elapsed + run.durationMs,
+        status: fallback && run.status === "passed" ? "untested" as const : run.status };
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
@@ -248,6 +251,10 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
       if (script) {
         const run = yield* runBun(dir, script, timeoutMs);
         if (run.status === "timedOut") return yield* baselineTimedOut(timeoutMs, run.command);
+        if (run.status === "untested") return yield* new BaselineFailed({
+          exitCode: 1, command: run.command,
+          output: run.output + "\nBun baseline ran no tests. Check test filters and skipped tests.",
+        });
         if (run.status === "failed") return yield* new BaselineFailed({ exitCode: run.exitCode, output: run.output, command: run.command });
         return { durationMs: run.durationMs, testCommand: run.command, unreliable: [],
           telemetryWarnings: run.telemetryWarnings, testDurations: run.testDurations, testFileDurations: run.testFileDurations,

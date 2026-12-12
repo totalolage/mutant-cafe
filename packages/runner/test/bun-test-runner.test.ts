@@ -4,13 +4,15 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
 import { beforeEach } from "vitest";
-import { TestRunner } from "@mutant-cafe/core";
+import { MutantSource, Reporter, TestRunner, type Mutant } from "@mutant-cafe/core";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { parseBunJunit, parseBunTestScript, selectBunRelatedTests } from "../src/BunTest.ts";
+import { parseBunJunit, parseBunTestScript, readBunScript, selectBunRelatedTests } from "../src/BunTest.ts";
 import { preflight } from "../src/Preflight.ts";
-import { TestRunnerLive } from "../src/TestRunner.ts";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import { runMutants, ScratchLive, TestRunnerLive } from "../src/index.ts";
 
 // The Vitest host injects its own warning preload, which forces full-suite selection.
 beforeEach(() => {
@@ -33,6 +35,7 @@ const hasBun = (() => {
 it("only reads direct Bun commands and preserves filters after bare --bail", () => {
   expect(parseBunTestScript("echo bun test && vitest run")).toEqual(parseBunTestScript());
   expect(parseBunTestScript("bun run vitest")).toEqual(parseBunTestScript());
+  expect(parseBunTestScript("MUTANT_CAFE_PROCESS_TOKEN=x mutant_cafe_process_ledger=y NODE_OPTIONS=z BUN_OPTIONS=q OK=yes bun test").env).toEqual({ OK: "yes" });
   expect(parseBunTestScript("bun test --bail test/unit").args).toEqual(["test/unit"]);
 });
 
@@ -97,7 +100,7 @@ it.live("selects related bun test files via static import graph", () =>
     yield* fs.writeFileString(`${root}/src/a.ts`, "export const a = 1;\n");
     yield* fs.writeFileString(`${root}/src/b.ts`, 'import { a } from "./a.ts"; export const b = a + 1;\n');
     yield* fs.writeFileString(`${root}/src/unrelated.ts`, "export const u = 99;\n");
-    yield* fs.writeFileString(`${root}/src/side-effect.ts`, "globalThis.__mcSideEffect = true;\n");
+    yield* fs.writeFileString(`${root}/src/side-effect.ts`, "console.log(42);\n");
     yield* fs.writeFileString(
       `${root}/test/b.test.ts`,
       'import { expect, test } from "bun:test"; import { b } from "../src/b.ts"; test("b", () => expect(b).toBe(2));\n',
@@ -123,6 +126,9 @@ it.live("selects related bun test files via static import graph", () =>
     yield* fs.remove(`${root}/lib`, { recursive: true });
     yield* fs.remove(`${root}/test/package.test.ts`);
     for (const [file, text] of [
+      ["test/other.test.ts", 'import { a } from /* comment */ "../src/a.ts"'],
+      ["test/other.test.ts", 'import /* comment */ "../src/a.ts"'],
+      ["test/other.test.ts", 'console.log(globalThis.shared)'],
       ["test/other.test.ts", 'import { a } from "@/a"'],
       ["test/other.test.ts", 'mock.module("../src/a", () => ({}))'],
       ["tsconfig.json", '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}'],
@@ -133,6 +139,85 @@ it.live("selects related bun test files via static import graph", () =>
       yield* fs.remove(`${root}/${file}`);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live("rejects absolute Windows paths and traversal in script arguments", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    for (const arg of ["C:/tests", "D:\\tests", "--preload=C:/setup.ts", "..\\tests"]) {
+      yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${arg}` } }));
+      expect((yield* readBunScript(root).pipe(Effect.flip))._tag).toBe("TestSpawnError");
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!hasBun)("scores passing Bun fallback as untested and selected survivors as missed in runMutants", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const original = "export const value = 1;";
+    const offset = original.indexOf("1");
+    for (const file of ["used.ts", "unused.ts"]) yield* fs.writeFileString(`${root}/${file}`, original);
+    yield* fs.writeFileString(`${root}/value.test.ts`, 'import { test, expect } from "bun:test"; import { value } from "./used"; test("positive", () => expect(value).toBeGreaterThan(0));');
+    const mutation = (file: string): Mutant => ({
+      id: file, file, functionName: "value", returnType: "number", genre: "FnValue",
+      description: "replace 1 with 2", synthetic: false,
+      span: { start: { line: 1, column: offset + 1 }, end: { line: 1, column: offset + 2 } },
+      replacement: { startOffset: offset, endOffset: offset + 1, text: "2" },
+    });
+    const report = yield* runMutants({
+      runner: "bun", root, tsconfig: "tsconfig.json", include: ["*.ts"], exclude: [], functionFilter: [],
+      jobs: 1, timeoutMultiplier: 5, minimumTimeoutMs: 15_000, neverTimeoutMs: 1_000, outDir: "mutants.out",
+    }, Stream.make(mutation("unused.ts"), mutation("used.ts"))).pipe(
+      Effect.provideService(MutantSource, { notMutated: () => Effect.succeed([]), generate: () => Stream.empty,
+        checkViable: () => Effect.succeed({ viable: true, diagnostics: [] }) }),
+      Effect.provideService(Reporter, { progress: () => Effect.void, write: () => Effect.void }),
+    );
+    expect(report.results.map(result => result.outcome)).toEqual(["untested", "missed"]);
+    expect(report.results[0]?.testCommand).not.toContain("./value.test.ts");
+    expect(report.results[1]?.testCommand).toContain("./value.test.ts");
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live.skipIf(!hasBun)("fails empty, skip-only and filtered-out Bun baselines", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const runner = yield* TestRunner;
+    for (const mode of ["empty", "skip", "filter"]) {
+      const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+      if (mode === "skip") yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test.skip("skip", () => {});');
+      if (mode === "filter") {
+        yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("pass", () => {});');
+        yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test missing-filter" } }));
+      }
+      const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+      yield* runner.open!(dir, false, false, 1, "bun");
+      const failure = yield* runner.baseline(dir, undefined, 15_000).pipe(Effect.flip);
+      expect(failure._tag).toBe("BaselineFailed");
+      if (failure._tag === "BaselineFailed") expect(failure.output).toContain("Bun baseline ran no tests");
+    }
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live.skipIf(!hasBun)("drains noisy Bun tests while retaining a bounded diagnostic tail", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/noisy.test.ts`, 'import { test } from "bun:test"; test("noise", () => { console.log("x".repeat(2000000)); console.log("last marker"); });');
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    const runner = yield* TestRunner;
+    yield* runner.open!(dir, false, false, 1, "bun");
+    const run = yield* runner.runRelated(dir, "unused.ts", 15_000);
+    expect(run.status).toBe("untested");
+    expect(run.testsCollected).toBe(true);
+    expect(run.output).toContain("truncated");
+    expect(run.output).toContain("last marker");
+    expect(run.output.length).toBeLessThan(66_000);
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
   20_000,
 );
 
@@ -214,7 +299,8 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
     // A leading global flag would dispatch this script instead of the native test subcommand.
     yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "exit 42" } }));
     const fallback = yield* runner.runRelated(dir, "src/no-importers.ts", 15_000);
-    expect(fallback.status).toBe("passed");
+    expect(fallback.status).toBe("untested");
+    expect(fallback.testsCollected).toBe(true);
     expect(fallback.command).not.toContain("./test/calc.test.ts");
 
     // Surviving mutant (still passes)

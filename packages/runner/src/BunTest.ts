@@ -68,7 +68,7 @@ export function parseBunTestScript(script?: string): ParsedBunTestScript {
     const token = tokens[i++]!;
     const eq = token.indexOf("=");
     const key = token.slice(0, eq);
-    if (!/^(?:MUTANT_CAFE_.*|NODE_OPTIONS|BUN_OPTIONS)$/.test(key)) env[key] = token.slice(eq + 1);
+    if (!/^(?:MUTANT_CAFE_.*|NODE_OPTIONS|BUN_OPTIONS)$/i.test(key)) env[key] = token.slice(eq + 1);
   }
   if (tokens[i++] !== "bun") return empty;
   const preArgs: string[] = [];
@@ -112,7 +112,7 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
   const scripts = pkg?.scripts !== null && typeof pkg?.scripts === "object" ? (pkg.scripts as Record<string, unknown>) : undefined;
   const script = typeof scripts?.test === "string" ? scripts.test : undefined;
   const parsed = parseBunTestScript(script);
-  if ([...parsed.preArgs, ...parsed.args].some(arg => /^--cwd(?:=|$)|(?:^|=)\/|(?:^|[=/])\.\.(?:\/|$)/.test(arg))) {
+  if ([...parsed.preArgs, ...parsed.args].some(arg => /^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/")))) {
     return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
   }
   // Normalize preloads for the child runtime, even when Node launched the CLI.
@@ -241,7 +241,7 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
           if (!config || /"(?:paths|baseUrl|extends)"/.test(config)) return false;
         } else if (SOURCE_FILE_PATTERN.test(name)) {
           const text = yield* fs.readFileString(full).pipe(Effect.orElseSucceed(() => undefined));
-          if (text === undefined || /\b(?:mock|require|createRequire)\b|\bimport\s*\(|\b(?:import|from)\s*\//.test(text)) return false;
+          if (text === undefined || /\b(?:mock|require|createRequire|globalThis|global|window)\b|\bimport\s*\(|\b(?:import|from)\s*\//.test(text)) return false;
           sources.set(full, text);
         }
       }
@@ -350,7 +350,10 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
 
   // A global preload before "test" can make Bun dispatch scripts.test instead.
   const command = [bunBin, "test", "--preload", owned.preloadPath, ...bunArgs];
-  const chunks: Array<string> = [];
+  // Drain both streams to EOF, retaining only the most recent 64 KiB for diagnostics.
+  const tail = new Uint8Array(64 * 1024);
+  let written = 0;
+  let timeoutMessage = "";
   let exitCode = 1;
 
   const child = Effect.scoped(Effect.gen(function* () {
@@ -370,8 +373,14 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
     yield* Effect.sync(() => owned.addRoot(handle.pid));
     yield* owned.trace("cold-spawn", { childPid: handle.pid });
     const collect = handle.all.pipe(
-      Stream.decodeText(),
-      Stream.runForEach((chunk) => Effect.sync(() => { chunks.push(chunk); })),
+      Stream.runForEach((chunk) => Effect.sync(() => {
+        written += chunk.length;
+        const bytes = chunk.subarray(-tail.length);
+        const start = (written - bytes.length) % tail.length;
+        const first = Math.min(bytes.length, tail.length - start);
+        tail.set(bytes.subarray(0, first), start);
+        tail.set(bytes.subarray(first), 0);
+      })),
     );
     const [code] = yield* Effect.all(
       [handle.exitCode.pipe(Effect.tap(() => owned.cleanup)), collect],
@@ -385,14 +394,19 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
     Effect.timeout(options.overallMs),
     Effect.catchTag("TimeoutError", () => Effect.sync(() => {
       exitCode = 124;
-      chunks.push(`\nBun test timed out after ${options.overallMs}ms overall, including startup.\n`);
+      timeoutMessage = `\nBun test timed out after ${options.overallMs}ms overall, including startup.\n`;
       return "timedOut" as const;
     })),
   ).pipe(Effect.mapError((error) => new TestSpawnError({ command, message: error.message })));
 
   yield* owned.cleanup;
   const ended = yield* Clock.currentTimeMillis;
-  const output = chunks.join("");
+  const offset = written % tail.length;
+  const decoder = new TextDecoder();
+  const output = (written <= tail.length
+    ? decoder.decode(tail.subarray(0, written))
+    : "[Earlier Bun output truncated]\n" + decoder.decode(tail.subarray(offset), { stream: true }) + decoder.decode(tail.subarray(0, offset))
+  ) + timeoutMessage;
 
   const junitExists = yield* fs.exists(junitPath).pipe(Effect.catch(() => Effect.succeed(false)));
   const junitXml = junitExists

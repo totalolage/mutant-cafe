@@ -27,6 +27,9 @@ jobs:
         with:
           bun-version: '1.4.3'
       - run: pnpm install --frozen-lockfile
+      - name: Test the native Bun runner and mutation outcomes
+        working-directory: packages/runner
+        run: bun ../../node_modules/vitest/vitest.mjs run test/bun-test-runner.test.ts --reporter=verbose --maxWorkers=2
       - name: Test Bun process ownership
         working-directory: packages/runner
         run: bun ../../node_modules/vitest/vitest.mjs run test/bun.test.ts --maxWorkers=2
