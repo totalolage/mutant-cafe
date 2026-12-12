@@ -36,6 +36,7 @@ it("only reads direct Bun commands and preserves filters after bare --bail", () 
   expect(parseBunTestScript("echo bun test && vitest run")).toEqual(parseBunTestScript());
   expect(parseBunTestScript("bun run vitest")).toEqual(parseBunTestScript());
   expect(parseBunTestScript("MUTANT_CAFE_PROCESS_TOKEN=x mutant_cafe_process_ledger=y NODE_OPTIONS=z BUN_OPTIONS=q OK=yes bun test").env).toEqual({ OK: "yes" });
+  expect(parseBunTestScript("bun test -- --bail --timeout=100").args).toEqual(["--", "--bail", "--timeout=100"]);
   expect(parseBunTestScript("bun test --bail test/unit").args).toEqual(["test/unit"]);
 });
 
@@ -146,7 +147,9 @@ it.live("rejects absolute Windows paths and traversal in script arguments", () =
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* fs.makeTempDirectoryScoped();
-    for (const arg of ["C:/tests", "D:\\tests", "--preload=C:/setup.ts", "..\\tests"]) {
+    const prefixes = ["-- -t", "-- --test-name-pattern", "--conditions -t", "--conditions --test-name-pattern", "--preload -t"];
+    const positional = prefixes.flatMap(prefix => ["../outside.test.ts", "C:/outside.test.ts", "D:\\outside.test.ts"].map(file => `${prefix} ${file}`));
+    for (const arg of ["C:/tests", "D:\\tests", "--preload=C:/setup.ts", "..\\tests", ...positional]) {
       yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${arg}` } }));
       expect((yield* readBunScript(root).pipe(Effect.flip))._tag).toBe("TestSpawnError");
     }
@@ -157,7 +160,7 @@ it.live.skipIf(!hasBun)("preserves test-name regexes that resemble Windows paths
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* TestRunner;
-    for (const filter of [String.raw`-t '\d+'`, '--test-name-pattern="A: works"', String.raw`--test-name-pattern="\d+"`]) {
+    for (const filter of [String.raw`-t '\d+'`, String.raw`--concurrent -t '\d+'`, '--test-name-pattern="A: works"', String.raw`--test-name-pattern="\d+"`]) {
       const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
       yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: `bun test ${filter}` } }));
       yield* fs.writeFileString(`${root}/a.test.ts`, 'import {test} from "bun:test"; test("A: works 123", () => {});');

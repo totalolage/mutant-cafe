@@ -82,6 +82,10 @@ export function parseBunTestScript(script?: string): ParsedBunTestScript {
   const args: string[] = [];
   while (i < tokens.length) {
     const token = tokens[i++]!;
+    if (token === "--") {
+      args.push(token, ...tokens.slice(i));
+      break;
+    }
     const flag = token.split("=")[0]!;
     if (CONTROLLED_FLAGS_NO_VALUE.has(flag)) continue;
     if (CONTROLLED_FLAGS_WITH_VALUE.has(flag)) {
@@ -103,6 +107,14 @@ function parseJsonSafe(raw: string): Record<string, unknown> | undefined {
   }
 }
 
+// A bare, unknown flag may consume the next token, even if it looks like -t.
+// Only exempt regex values when the option position is unambiguous.
+const BOOLEAN_FLAGS = new Set([
+  "--no-orphans", "-u", "--update-snapshots", "--todo", "--only", "--concurrent",
+  "--randomize", "--coverage", "--dots", "--only-failures", "--isolate", "--no-isolate",
+  "--update-timings", "--check",
+]);
+
 export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -113,10 +125,16 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
   const script = typeof scripts?.test === "string" ? scripts.test : undefined;
   const parsed = parseBunTestScript(script);
   const args = [...parsed.preArgs, ...parsed.args];
+  let positional = false;
+  let mayBeValue = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === "-t" || arg === "--test-name-pattern") { i++; continue; }
-    if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
+    if (arg === "--") positional = true;
+    if (!positional && !mayBeValue) {
+      if (arg === "-t" || arg === "--test-name-pattern") { i++; continue; }
+      if (/^(?:-t|--test-name-pattern)=/.test(arg)) continue;
+    }
+    mayBeValue = arg.startsWith("-") && !arg.includes("=") && !BOOLEAN_FLAGS.has(arg);
     if (/^--cwd(?:=|$)|(?:^|=)(?:[A-Za-z]:|\/)|(?:^|[=/])\.\.(?:\/|$)/.test(arg.replaceAll("\\", "/"))) {
       return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
     }
