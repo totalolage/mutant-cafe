@@ -109,12 +109,24 @@ function parseJsonSafe(raw: string): Record<string, unknown> | undefined {
 
 // A bare, unknown flag may consume the next token, even if it looks like -t.
 // Only exempt regex values when the option position is unambiguous.
+// Bun 1.4.3 test and runtime flags from `bun test --help` and `bun --help`.
+// Bare --parallel leaves a following -t intact. Unknown flags stay conservative.
 const BOOLEAN_FLAGS = new Set([
   "--no-orphans", "-u", "--update-snapshots", "--todo", "--only", "--concurrent",
   "--randomize", "--coverage", "--dots", "--only-failures", "--isolate", "--no-isolate",
-  "--update-timings", "--check", "--smol", "--no-env-file", "--no-install", "--no-warnings",
-  "--no-macros", "--no-addons", "--preserve-symlinks", "--preserve-symlinks-main",
-  "--prefer-offline", "--prefer-latest", "--expose-gc", "--no-deprecation", "--silent",
+  "--parallel", "--test-worker", "--update-timings",
+  "--silent", "-v", "--version", "--revision", "-b", "--bun", "--workspaces",
+  "--sequential", "--no-exit-on-error", "--watch", "--hot", "--no-clear-screen",
+  "--check", "--smol", "--interactive", "--cpu-prof", "--cpu-prof-md", "--heap-prof",
+  "--heap-prof-md", "--if-present", "--no-install", "--prefer-offline", "--prefer-latest",
+  "--experimental-http2-fetch", "--experimental-http3-fetch", "--insecure-http-parser",
+  "--experimental-stream-iter", "--expose-gc", "--no-deprecation", "--throw-deprecation",
+  "--no-warnings", "--trace-warnings", "--trace-deprecation", "--pending-deprecation",
+  "--zero-fill-buffers", "--use-system-ca", "--use-openssl-ca", "--use-bundled-ca",
+  "--tls-min-v1.0", "--tls-min-v1.1", "--tls-min-v1.2", "--tls-min-v1.3", "--tls-max-v1.2",
+  "--tls-max-v1.3", "--redis-preconnect", "--sql-preconnect", "--no-addons", "--no-ffi-cc",
+  "--preserve-symlinks", "--preserve-symlinks-main", "--no-macros", "--jsx-side-effects",
+  "--ignore-dce-annotations", "--no-env-file", "--no-color", "--color", "-h", "--help",
 ]);
 
 export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: string) {
